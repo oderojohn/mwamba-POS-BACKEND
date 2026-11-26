@@ -42,6 +42,7 @@ INSTALLED_APPS = [
     'sales',
     'payments',
     'customers',
+    'kra',
     'repairs',
     'preorders',
     'suppliers',
@@ -106,6 +107,8 @@ if os.environ.get('USE_SQLITE') == '1' or (len(_sys.argv) > 1 and _sys.argv[1] =
         'default': {
             'ENGINE': 'django.db.backends.sqlite3',
             'NAME': BASE_DIR / 'db.sqlite3',
+            # wait for concurrent writers (dev server is threaded) instead of failing at once
+            'OPTIONS': {'timeout': 20, 'transaction_mode': 'IMMEDIATE'},
         }
     }
 # DATABASES = {

@@ -26,6 +26,7 @@ from shifts.models import Shift
 
 from ..models import Cart, CartItem, Sale, SaleItem, Return, ReturnItem, ReturnCode
 from .receipt_number_service import get_next_receipt_number, get_next_return_receipt_number
+from kra import services as kra
 
 CENT = Decimal('0.01')
 MANAGER_ROLES = {'admin', 'manager'}
@@ -103,10 +104,21 @@ def checkout(*, user, data, held_cart_id=None):
     if client_txn_id and len(client_txn_id) > 64:
         raise SaleError('client_txn_id is too long')
 
+    want_kra = _truthy(data.get('kra_receipt'))
+    kra_name = str(data.get('kra_customer_name') or '').strip()
+    try:
+        kra_pin = kra.clean_pin(data.get('kra_customer_pin'))
+    except kra.KraError as e:
+        raise SaleError(str(e), code='invalid_kra_pin')
+
     with transaction.atomic():
         if client_txn_id:
             existing = Sale.objects.filter(client_txn_id=client_txn_id).first()
             if existing:
+                if want_kra and not existing.voided and not kra.invoice_for(existing):
+                    # retry of a sale whose first response was lost, now with "KRA receipt" ticked
+                    kra.issue_invoice(existing, customer_name=kra_name, customer_pin=kra_pin,
+                                      user_profile=profile)
                 return existing, False, _extras(existing)
 
         shift = Shift.objects.select_for_update().filter(cashier=profile, status='open').first()
@@ -233,6 +245,9 @@ def checkout(*, user, data, held_cart_id=None):
         amount_due = final_amount - credit
         _record_payments(sale, data, amount_due)
 
+        if want_kra:
+            kra.issue_invoice(sale, customer_name=kra_name, customer_pin=kra_pin, user_profile=profile)
+
         shift.recompute_totals()
         extras = _extras(sale)
         if remaining_code:
@@ -273,6 +288,33 @@ def _record_payments(sale, data, amount_due):
             reference_number=reference if ptype == 'mpesa' else None,
         ))
     return payments
+
+
+def _truthy(v):
+    return v is True or str(v).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def issue_kra_invoice_later(*, user, sale_id, customer_name='', customer_pin=''):
+    """Give an existing sale a KRA invoice (same business day only)."""
+    profile = get_profile(user)
+    try:
+        pin = kra.clean_pin(customer_pin)
+    except kra.KraError as e:
+        raise SaleError(str(e), code='invalid_kra_pin')
+    with transaction.atomic():
+        sale = Sale.objects.select_for_update().filter(id=sale_id).first()
+        if not sale:
+            raise SaleError('Sale not found', status=404)
+        if not is_manager(user) and not (sale.shift and sale.shift.cashier_id == profile.id
+                                         and sale.shift.status == 'open'):
+            raise SaleError('You can only do this for your own sales during your open shift', status=403)
+        if timezone.localtime(sale.sale_date).date() != timezone.localdate():
+            raise SaleError('KRA receipts can only be issued on the day of the sale')
+        try:
+            kra.issue_invoice(sale, customer_name=customer_name, customer_pin=pin, user_profile=profile)
+        except kra.KraError as e:
+            raise SaleError(str(e))
+        return sale
 
 
 def _extras(sale):
@@ -323,6 +365,10 @@ def void_sale(*, user, sale_id, reason, require_manager=True):
             if qty > 0:
                 stock.restore_from_sale(products[item.product_id], qty, receipt_number=sale.receipt_number,
                                         user=profile, reason=f'Sale void {sale.receipt_number} - {reason}'[:200])
+
+        # a KRA-invoiced sale cannot just disappear: credit the units not already returned
+        kra.issue_credit_note(sale, quantities={i.id: i.quantity - i.returned_quantity for i in items},
+                              user_profile=profile)
 
         sale.payment_set.filter(status='completed').update(status='refunded')
         sale.voided = True
@@ -414,6 +460,10 @@ def create_return(*, user, data):
             si.save(update_fields=['returned_quantity'])
             stock.restore_from_sale(products[si.product_id], qty, receipt_number=sale.receipt_number,
                                     user=profile, reason=f'Return {ret.receipt_number}')
+
+        kra.issue_credit_note(sale, return_record=ret,
+                              quantities={si.id: qty for si, qty, _ in lines},
+                              refunds={si.id: refund for si, _, refund in lines}, user_profile=profile)
 
         code = None
         if refund_method == 'return_code' and total_refund > 0:

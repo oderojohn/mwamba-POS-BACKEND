@@ -23,6 +23,11 @@ class Product(models.Model):
     barcode = models.CharField(max_length=100, blank=True)
     description = models.TextField(blank=True)
     is_active = models.BooleanField(default=True)
+    # KRA eTIMS: tax type (standard eTIMS codes, B = VAT 16%), item classification, registration with Bizkit
+    kra_tax_type = models.CharField(max_length=1, default='B', choices=[
+        ('A', 'Exempt'), ('B', 'VAT 16%'), ('C', 'Zero-rated'), ('D', 'Non-VAT'), ('E', 'VAT 8%')])
+    kra_item_class_code = models.CharField(max_length=20, blank=True)
+    kra_registered_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

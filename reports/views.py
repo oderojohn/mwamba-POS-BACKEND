@@ -1001,7 +1001,8 @@ class SalesSummaryView(generics.GenericAPIView):
         date_to = request.query_params.get('date_to')
 
         # Check if no shift_id and no date range (when viewing sales summary for today)
-        if not shift_id and not date_from and not date_to:
+        dashboard = request.query_params.get('dashboard')
+        if not shift_id and not date_from and not date_to and not dashboard:
             # Return sales for current user's current shift
             from users.models import UserProfile
             from shifts.models import Shift
@@ -1031,8 +1032,8 @@ class SalesSummaryView(generics.GenericAPIView):
             return Response(sales_data)
         else:
             # Return dashboard summary data
-            today = timezone.now().date()
-            week_ago = today - timedelta(days=7)
+            today = timezone.localdate()
+            week_ago = today - timedelta(days=6)
 
             # Today's sales
             today_sales = self._get_today_sales()
@@ -1047,8 +1048,8 @@ class SalesSummaryView(generics.GenericAPIView):
             # Sales data for chart (last 7 days)
             sales_data = self._get_sales_trend_data(week_ago, today)
 
-            # Payment methods distribution
-            payment_methods = self._get_payment_methods_data(today)
+            # Payment methods distribution (same 7 days as the trend)
+            payment_methods = self._get_payment_methods_data(week_ago, today)
 
             # Top products
             top_products = self._get_top_products(week_ago, today)
@@ -1072,8 +1073,7 @@ class SalesSummaryView(generics.GenericAPIView):
                 'returns_data': returns_data
             }
 
-            serializer = SalesSummarySerializer(data)
-            return Response(serializer.data)
+            return Response(data)
 
     def _determine_payment_method(self, sale):
         """Determine payment method based on payment records"""
@@ -1136,8 +1136,8 @@ class SalesSummaryView(generics.GenericAPIView):
         total_cost = totals['cost_of_goods_sold']
         gross_profit = totals['gross_profit']
 
-        # If no cost data, profit is 0
-        net_profit = gross_profit * 0.95 if gross_profit > 0 else 0
+        # Expenses are not tracked here, so net profit equals gross profit
+        net_profit = gross_profit
         
         return {
             'total': total_sales,
@@ -1151,31 +1151,32 @@ class SalesSummaryView(generics.GenericAPIView):
         from django.db.models.functions import TruncDate
 
         sales_trend = Sale.objects.filter(
-            sale_date__date__range=[start_date, end_date]
+            sale_date__date__range=[start_date, end_date], voided=False
         ).annotate(
             date=TruncDate('sale_date')
         ).values('date').annotate(
             amount=Sum('final_amount')
         ).order_by('date')
+        by_day = {item['date']: float(item['amount'] or 0) for item in sales_trend}
 
-        result = [
+        # One entry per day, including days with no sales
+        days = (end_date - start_date).days + 1
+        return [
             {
-                'date': item['date'].strftime('%Y-%m-%d'),
-                'amount': float(item['amount'] or 0)
+                'date': (start_date + timedelta(days=i)).strftime('%Y-%m-%d'),
+                'amount': by_day.get(start_date + timedelta(days=i), 0.0),
             }
-            for item in sales_trend
+            for i in range(days)
         ]
 
-        # If no data, return empty array (frontend will handle fallback)
-        return result
-
-    def _get_payment_methods_data(self, date):
+    def _get_payment_methods_data(self, start_date, end_date=None):
         from payments.models import Payment
 
+        end_date = end_date or start_date
         payments = Payment.objects.filter(
-            created_at__date=date,
-            status='completed'
-        )
+            created_at__date__range=[start_date, end_date],
+            status='completed',
+        ).exclude(sale__voided=True)
 
         payment_totals = {}
         total_amount = 0
@@ -1192,13 +1193,18 @@ class SalesSummaryView(generics.GenericAPIView):
                 payment_totals[payment_type] = payment_totals.get(payment_type, 0) + amount
                 total_amount += amount
 
+        labels = {'cash': 'Cash', 'mpesa': 'M-Pesa', 'mobile': 'M-Pesa', 'card': 'Card'}
+        merged = {}
+        for method, amount in payment_totals.items():
+            label = labels.get(str(method).lower(), str(method).title())
+            merged[label] = merged.get(label, 0) + amount
         return [
             {
                 'method': method,
-                'amount': amount,
+                'amount': round(amount, 2),
                 'percentage': (amount / total_amount * 100) if total_amount > 0 else 0
             }
-            for method, amount in payment_totals.items()
+            for method, amount in merged.items() if amount > 0
         ]
 
     def _get_top_products(self, start_date, end_date):

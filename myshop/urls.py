@@ -35,6 +35,7 @@ urlpatterns = [
     path('api/', include('sales.urls')),
     path('api/payments/', include('payments.urls')),
     path('api/customers/', include('customers.urls')),
+    path('api/kra/', include('kra.urls')),
     path('api/customers/', CustomerViewSet.as_view({'get': 'list', 'post': 'create'})),
     path('api/customers/<int:pk>/', CustomerViewSet.as_view({'get': 'retrieve', 'put': 'update', 'delete': 'destroy'})),
     path('api/repairs/', RepairViewSet.as_view({'get': 'list', 'post': 'create'})),

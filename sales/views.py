@@ -32,7 +32,7 @@ class SaleViewSet(viewsets.ModelViewSet):
         'customer', 'voided_by__user', 'edited_by__user'
     ).prefetch_related(
         Prefetch('saleitem_set', queryset=SaleItem.objects.select_related('product')),
-        'payment_set',
+        'payment_set', 'kra_documents__original',
     ).all()
     serializer_class = SaleSerializer
     pagination_class = StandardResultsPagination
@@ -686,6 +686,18 @@ class SaleViewSet(viewsets.ModelViewSet):
         if request.data.get('hold_order'):
             return self._hold_order(request)
         return self._run_checkout(request)
+
+    @action(detail=True, methods=['post'])
+    def kra_invoice(self, request, pk=None):
+        """Issue a KRA (eTIMS) tax invoice for an existing sale, same day only."""
+        try:
+            sale = checkout.issue_kra_invoice_later(
+                user=request.user, sale_id=pk,
+                customer_name=request.data.get('customer_name') or '',
+                customer_pin=request.data.get('customer_pin') or '')
+        except checkout.SaleError as e:
+            return Response(e.as_response_data(), status=e.status)
+        return Response(self.get_serializer(self.get_queryset().get(pk=sale.pk)).data)
 
     def update(self, request, *args, **kwargs):
         return Response({'error': 'Sales cannot be edited. Void the sale or process a return.'},

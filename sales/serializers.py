@@ -36,6 +36,11 @@ class SaleSerializer(serializers.ModelSerializer):
     split_data = serializers.SerializerMethodField()
     voided_by_name = serializers.SerializerMethodField()
     edited_by_name = serializers.SerializerMethodField()
+    kra_invoice = serializers.SerializerMethodField()
+
+    def get_kra_invoice(self, obj):
+        from kra.services import sale_invoice_dict
+        return sale_invoice_dict(obj)
 
     class Meta:
         model = Sale
@@ -44,7 +49,7 @@ class SaleSerializer(serializers.ModelSerializer):
                   'receipt_number', 'return_code_used', 'return_code_amount',
                   'voided', 'void_reason', 'voided_at', 'voided_by', 
                   'edit_reason', 'edited_at', 'edited_by', 'payment_method', 'split_data', 
-                  'voided_by_name', 'edited_by_name', 'items', 'cart', 'client_txn_id']
+                  'voided_by_name', 'edited_by_name', 'items', 'cart', 'client_txn_id', 'kra_invoice']
         read_only_fields = fields  # sales change only through checkout/void/return endpoints
     
     def get_items(self, obj):

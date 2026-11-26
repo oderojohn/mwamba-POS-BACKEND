@@ -12,7 +12,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
     pagination_class = StandardResultsPagination
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     filterset_fields = ['customer_type', 'is_active']
-    search_fields = ['name', 'phone', 'email', 'business_name']
+    search_fields = ['name', 'phone', 'email', 'business_name', 'kra_pin']
     ordering_fields = ['name', 'created_at']
     ordering = ['name']
 

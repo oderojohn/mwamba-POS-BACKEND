@@ -103,7 +103,7 @@ class CurrentShiftView(generics.RetrieveAPIView):
         shift = Shift.objects.filter(cashier=profile, status='open').prefetch_related(
             Prefetch('sale_set', queryset=Sale.objects.select_related(
                 'customer', 'voided_by__user', 'edited_by__user').prefetch_related(
-                'saleitem_set__product', 'payment_set'))
+                'saleitem_set__product', 'payment_set', 'kra_documents'))
         ).select_related('cashier__user', 'approved_by__user').first() if profile else None
         if not shift:
             return Response({'has_active_shift': False, 'status': 'closed',
