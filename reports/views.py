@@ -31,28 +31,82 @@ from .serializers import (
 )
 
 
-def sales_profit(sales_qs):
-    """Net revenue, cost of goods sold and gross profit for a Sale queryset, in the DB.
+def _profit_expressions():
+    from django.db.models import DecimalField, ExpressionWrapper, OuterRef, Subquery, Value
+    from django.db.models.functions import Coalesce, Greatest
+    from sales.models import SaleItem
+    money = DecimalField(max_digits=14, decimal_places=2)
+    items_total = SaleItem.objects.filter(sale=OuterRef('pk')).values('sale').annotate(
+        t=Sum(ExpressionWrapper(F('unit_price') * F('quantity'), output_field=money))).values('t')
+    # part of a sale total not backed by recorded line items (older sales, before the 13 Nov 2026 fix)
+    unitemised = Greatest(F('total_amount') - Coalesce(Subquery(items_total, output_field=money),
+                                                       Value(0, output_field=money)),
+                          Value(0, output_field=money), output_field=money)
+    cogs = ExpressionWrapper(
+        Coalesce(F('cost_price'), F('product__cost_price')) * (F('quantity') - F('returned_quantity')),
+        output_field=money)
+    return unitemised, cogs
 
-    Voided sales are excluded. Returned units are excluded from cost, and refunds are
-    subtracted from revenue. Cost uses the product's cost price.
-    """
-    from sales.models import Return, SaleItem
-    from django.db.models import DecimalField, ExpressionWrapper
-    live = sales_qs.filter(voided=False)
-    agg = live.aggregate(revenue=Sum('final_amount'), count=Count('id'))
-    refunds = Return.objects.filter(sale__in=live).aggregate(t=Sum('total_refund_amount'))['t'] or Decimal('0')
-    cogs = SaleItem.objects.filter(sale__in=live).aggregate(t=Sum(ExpressionWrapper(
-        F('product__cost_price') * (F('quantity') - F('returned_quantity')),
-        output_field=DecimalField(max_digits=14, decimal_places=2))))['t'] or Decimal('0')
-    revenue = (agg['revenue'] or Decimal('0')) - refunds
+
+def _profit_row(sales, refunds, unitemised, cogs, count):
+    sales, refunds = Decimal(sales or 0), Decimal(refunds or 0)
+    unitemised, cogs = Decimal(unitemised or 0), Decimal(cogs or 0)
+    net_sales = sales - refunds
+    gross = net_sales - unitemised - cogs
     return {
-        'revenue': float(revenue),
-        'transactions': agg['count'] or 0,
-        'cost_of_goods_sold': float(cogs),
-        'gross_profit': float(revenue - cogs),
-        'refunds': float(refunds),
+        'sales': float(sales),                 # sale totals after discounts (money taken)
+        'refunds': float(refunds),             # refunds on those sales
+        'net_sales': float(net_sales),
+        'unitemised_sales': float(unitemised),  # no item detail: no cost known, left out of profit
+        'cost_of_goods_sold': float(cogs),     # cost at time of sale x units kept
+        'gross_profit': float(gross),
+        'net_profit': float(gross),            # expenses are not tracked in these reports
+        'transactions': count or 0,
     }
+
+
+def profit_by(sales_qs, group=None):
+    """Sales, refunds, cost of goods sold and profit for non-voided sales, computed in the DB.
+
+    group: None -> one dict; 'day' -> {date: dict}; 'shift' -> {shift_id: dict}.
+    The single definition used by every report:
+      net sales     = sale totals - refunds
+      cost of goods = cost at time of sale x units not returned
+      gross profit  = net sales - unitemised sales - cost of goods
+      net profit    = gross profit (no expense data here)
+    """
+    from django.db.models.functions import TruncDate
+    from sales.models import Return, SaleItem
+    live = sales_qs.filter(voided=False)
+    unitemised, cogs_expr = _profit_expressions()
+    if group == 'day':
+        key, sale_key = TruncDate('sale_date'), TruncDate('sale__sale_date')
+    elif group == 'shift':
+        key, sale_key = F('shift_id'), F('sale__shift_id')
+    else:
+        key = sale_key = None
+
+    def grouped(qs, k, **aggs):
+        if k is None:
+            return {None: qs.aggregate(**aggs)}
+        return {r['g']: r for r in qs.annotate(g=k).values('g').annotate(**aggs)}
+
+    s = grouped(live.annotate(unit=unitemised), key, sales=Sum('final_amount'), unit_sum=Sum('unit'),
+                count=Count('id'))
+    r = grouped(Return.objects.filter(sale__in=live), sale_key, t=Sum('total_refund_amount'))
+    c = grouped(SaleItem.objects.filter(sale__in=live), sale_key, t=Sum(cogs_expr))
+    out = {g: _profit_row(v['sales'], (r.get(g) or {}).get('t'), v['unit_sum'], (c.get(g) or {}).get('t'),
+                          v['count']) for g, v in s.items()}
+    if group is None:
+        return out.get(None) or _profit_row(0, 0, 0, 0, 0)
+    return out
+
+
+def sales_profit(sales_qs):
+    """Backward-compatible wrapper around profit_by (revenue = net sales)."""
+    p = profit_by(sales_qs)
+    return {**p, 'revenue': p['net_sales']}
+
 
 class ReportViewSet(viewsets.ModelViewSet):
     queryset = Report.objects.all()
@@ -155,27 +209,15 @@ class ReportViewSet(viewsets.ModelViewSet):
                 payments_by_date[date_key] = {}
             payments_by_date[date_key][payment['payment_type']] = float(payment['amount'])
 
+        days = profit_by(Sale.objects.filter(sale_date__date__range=[date_from, date_to]), 'day')
         result = []
         for sale in sales:
             date_str = sale['date'].strftime('%Y-%m-%d')
             day_payments = payments_by_date.get(date_str, {})
-
-            # Calculate actual gross profit and cost of goods sold for the day
-            sales_items_for_day = SaleItem.objects.filter(
-                sale__sale_date__date=sale['date'],
-                sale__voided=False
-            ).select_related('product')
-
-            day_gross_profit = 0
-            day_cost_of_goods_sold = 0
-            for item in sales_items_for_day:
-                if item.product and item.product.cost_price:
-                    profit_per_item = (item.unit_price - item.product.cost_price) * item.quantity
-                    day_gross_profit += float(profit_per_item)
-                    day_cost_of_goods_sold += float(item.product.cost_price * item.quantity)
-
-            # Net profit (estimated as gross profit minus 5% operating costs)
-            day_net_profit = day_gross_profit * 0.95
+            p = days.get(sale['date']) or profit_by(Sale.objects.none())
+            day_gross_profit = p['gross_profit']
+            day_cost_of_goods_sold = p['cost_of_goods_sold']
+            day_net_profit = p['net_profit']
 
             result.append({
                 'date': date_str,
@@ -201,7 +243,7 @@ class ReportViewSet(viewsets.ModelViewSet):
 
         # Total sales for the day
         total_sales = Sale.objects.filter(
-            sale_date__date=date
+            sale_date__date=date, voided=False
         ).aggregate(
             total_amount=Sum('final_amount'),
             transaction_count=Count('id')
@@ -229,16 +271,10 @@ class ReportViewSet(viewsets.ModelViewSet):
             sale__voided=False
         ).select_related('product')
 
-        gross_profit = 0
-        cost_of_goods_sold = 0
-        for item in sales_items:
-            if item.product and item.product.cost_price:
-                profit_per_item = (item.unit_price - item.product.cost_price) * item.quantity
-                gross_profit += float(profit_per_item)
-                cost_of_goods_sold += float(item.product.cost_price * item.quantity)
-
-        # Net profit (estimated as gross profit minus 5% operating costs)
-        net_profit = gross_profit * 0.95
+        p = profit_by(Sale.objects.filter(sale_date__date=date))
+        gross_profit = p['gross_profit']
+        cost_of_goods_sold = p['cost_of_goods_sold']
+        net_profit = p['net_profit']
 
         # Top products sold today
         top_products = SaleItem.objects.filter(
@@ -364,39 +400,21 @@ class ReportViewSet(viewsets.ModelViewSet):
         return sorted(result, key=lambda x: x['total_purchases'], reverse=True)
 
     def _calculate_profit_loss(self, date_from, date_to):
-        """Calculate profit & loss for the period using the same logic as product performance"""
-        from sales.models import SaleItem
-        from django.db.models import Sum
-
-        # Calculate total revenue and cost of goods sold from SaleItem data (exclude voided sales)
-        sales_data = SaleItem.objects.filter(
-            sale__sale_date__date__range=[date_from, date_to],
-            sale__voided=False
-        ).aggregate(
-            total_revenue=Sum(F('unit_price') * F('quantity')),
-            total_cost=Sum(F('product__cost_price') * F('quantity'))
-        )
-
-        total_revenue = float(sales_data['total_revenue'] or 0)
-        cost_of_goods_sold = float(sales_data['total_cost'] or 0)
-
-        gross_profit = total_revenue - cost_of_goods_sold
-
-        # Estimated operating expenses (5% of gross profit)
-        operating_expenses = gross_profit * 0.05
-
-        net_profit = gross_profit - operating_expenses
-        profit_margin = (net_profit / total_revenue) * 100 if total_revenue > 0 else 0
-
+        """Profit & loss for the period (same definition as every other report)."""
+        from sales.models import Sale
+        p = profit_by(Sale.objects.filter(sale_date__date__range=[date_from, date_to]))
+        net = p['net_sales']
         return {
             'date_from': date_from,
             'date_to': date_to,
-            'total_revenue': total_revenue,
-            'cost_of_goods_sold': cost_of_goods_sold,
-            'gross_profit': gross_profit,
-            'operating_expenses': operating_expenses,
-            'net_profit': net_profit,
-            'profit_margin_percentage': profit_margin
+            'total_revenue': net,
+            'refunds': p['refunds'],
+            'unitemised_sales': p['unitemised_sales'],
+            'cost_of_goods_sold': p['cost_of_goods_sold'],
+            'gross_profit': p['gross_profit'],
+            'operating_expenses': 0.0,   # not tracked here (see the accounting module)
+            'net_profit': p['net_profit'],
+            'profit_margin_percentage': (p['net_profit'] / net * 100) if net > 0 else 0,
         }
 
 class SalesSummaryView(generics.GenericAPIView):
@@ -453,21 +471,10 @@ class SalesSummaryView(generics.GenericAPIView):
             sale__voided=False
         ).select_related('product')
 
-        gross_profit = 0
-        for item in sales_items:
-            if item.product and item.product.cost_price:
-                profit_per_item = (item.unit_price - item.product.cost_price) * item.quantity
-                gross_profit += float(profit_per_item)
-
-        # Calculate cost of goods sold
-        cost_of_goods_sold = sum(
-            float(item.product.cost_price * item.quantity)
-            for item in sales_items
-            if item.product and item.product.cost_price
-        )
-
-        # Net profit (estimated as gross profit minus 5% operating costs)
-        net_profit = gross_profit * 0.95
+        _p = profit_by(Sale.objects.filter(id__in=sales_items.values('sale_id')))
+        gross_profit = _p['gross_profit']
+        cost_of_goods_sold = _p['cost_of_goods_sold']
+        net_profit = _p['net_profit']
 
         # Get returns for the shift
         from sales.models import Return
@@ -629,10 +636,10 @@ class SalesSummaryView(generics.GenericAPIView):
         gross_profit = totals['gross_profit']
         cost_of_goods_sold = totals['cost_of_goods_sold']
 
-        # Net profit (estimated as gross profit minus 5% operating costs)
-        net_profit = gross_profit * 0.95
+        net_profit = totals['net_profit']
 
         result = {
+            'unitemised_sales': totals['unitemised_sales'],
             'total_sales': total_sales,
             'total_transactions': total_transactions,
             'average_sale': total_sales / total_transactions if total_transactions > 0 else 0,
@@ -709,13 +716,9 @@ class SalesSummaryView(generics.GenericAPIView):
         money = DecimalField(max_digits=14, decimal_places=2)
         sales_agg = {r['shift_id']: r for r in Sale.objects.filter(shift_id__in=shift_ids, voided=False)
                      .values('shift_id').annotate(total=Sum('final_amount'), count=Count('id'))}
-        refunds_by_shift = {r['sale__shift_id']: r['t'] for r in Return.objects.filter(
-            sale__shift_id__in=shift_ids, sale__voided=False).values('sale__shift_id').annotate(
-            t=Sum('total_refund_amount'))}
-        cogs_by_shift = {r['sale__shift_id']: r['t'] for r in SaleItem.objects.filter(
-            sale__shift_id__in=shift_ids, sale__voided=False).values('sale__shift_id').annotate(
-            t=Sum(ExpressionWrapper(F('product__cost_price') * (F('quantity') - F('returned_quantity')),
-                                    output_field=money)))}
+        # same profit definition as every other report, grouped by shift
+        profit_by_shift = profit_by(Sale.objects.filter(shift_id__in=shift_ids), 'shift')
+        total_unitemised = 0
         returns_agg = {r['shift_id']: r for r in Return.objects.filter(shift_id__in=shift_ids, sale__voided=False)
                        .values('shift_id').annotate(total=Sum('total_refund_amount'), count=Count('id'))}
         pay_by_shift = defaultdict(dict)
@@ -762,15 +765,15 @@ class SalesSummaryView(generics.GenericAPIView):
             held_orders = [c for c in held_by_cashier.get(shift.cashier_id, [])
                            if shift.id in detail_ids and shift.start_time <= c.created_at <= end]
 
-            revenue = (agg['total'] or Decimal('0')) - (refunds_by_shift.get(shift.id) or 0)
-            cogs = cogs_by_shift.get(shift.id) or Decimal('0')
-            shift_total_sales = float(revenue)
+            sp = profit_by_shift.get(shift.id) or profit_by(Sale.objects.none())
+            total_unitemised += sp['unitemised_sales']
+            shift_total_sales = sp['net_sales']
             shift_transactions = agg['count']
             ragg = returns_agg.get(shift.id) or {}
             shift_total_returns = float(ragg.get('total') or 0)
             shift_return_count = ragg.get('count') or 0
-            shift_gross_profit = float(revenue - cogs)
-            shift_cost_of_goods_sold = float(cogs)
+            shift_gross_profit = sp['gross_profit']
+            shift_cost_of_goods_sold = sp['cost_of_goods_sold']
             shift_payment_breakdown = dict(pay_by_shift.get(shift.id, {}))
 
             # Add to overall totals
@@ -797,7 +800,8 @@ class SalesSummaryView(generics.GenericAPIView):
                 'total_transactions': shift_transactions,
                 'average_sale': shift_total_sales / shift_transactions if shift_transactions > 0 else 0,
                 'gross_profit': shift_gross_profit,
-                'net_profit': shift_gross_profit * 0.95,  # Estimated
+                'net_profit': shift_gross_profit,
+                'unitemised_sales': sp['unitemised_sales'],
                 'cost_of_goods_sold': shift_cost_of_goods_sold,
                 'opening_cash': float(shift.opening_balance) if shift.opening_balance is not None else 0,
                 'closing_cash': float(shift.closing_balance) if shift.closing_balance is not None else 0,
@@ -900,7 +904,8 @@ class SalesSummaryView(generics.GenericAPIView):
             'average_sale': total_sales / total_transactions if total_transactions > 0 else 0,
             'today_sales': total_sales,  # For compatibility
             'gross_profit': total_gross_profit,
-            'net_profit': total_gross_profit * 0.95,
+            'net_profit': total_gross_profit,
+            'unitemised_sales': total_unitemised,
             'cost_of_goods_sold': total_cost_of_goods_sold,
             'sales_by_payment_method': payment_breakdown,
             'shifts': shift_summaries,
@@ -1277,14 +1282,7 @@ class SalesSummaryView(generics.GenericAPIView):
             sale__voided=False
         ).select_related('product')
 
-        today_profit = 0
-        for item in sales_items_today:
-            if item.product and item.product.cost_price:
-                profit_per_item = (item.unit_price - item.product.cost_price) * item.quantity
-                today_profit += float(profit_per_item)
-
-        # Apply 5% operating cost deduction for net profit
-        today_profit = today_profit * 0.95
+        today_profit = profit_by(Sale.objects.filter(sale_date__date=today))['net_profit']
 
         # Products sold today
         products_today = self._get_products_sold_today(today)
@@ -1435,37 +1433,22 @@ class SalesSummaryView(generics.GenericAPIView):
                 payments_by_date[date_key] = {}
             payments_by_date[date_key][payment['payment_type']] = float(payment['amount'])
 
-        # Item revenue and cost per day in ONE grouped query (was one query + a Python
-        # loop over every sale line, per day: minutes for a year of data)
-        from django.db.models import DecimalField, ExpressionWrapper
-        money = DecimalField(max_digits=14, decimal_places=2)
-        items_by_date = {
-            row['date'].strftime('%Y-%m-%d'): row
-            for row in SaleItem.objects.filter(
-                sale__sale_date__date__range=[date_from, date_to],
-                sale__voided=False,
-            ).annotate(date=TruncDate('sale__sale_date')).values('date').annotate(
-                # products without a cost price are left out of profit (as before)
-                item_revenue=Sum(ExpressionWrapper(F('unit_price') * F('quantity'), output_field=money),
-                                 filter=Q(product__cost_price__gt=0)),
-                cogs=Sum(ExpressionWrapper(F('product__cost_price') * F('quantity'), output_field=money),
-                         filter=Q(product__cost_price__gt=0)),
-            )
-        }
+        days = profit_by(Sale.objects.filter(sale_date__date__range=[date_from, date_to]), 'day')
 
         result = []
         for sale in sales:
             date_str = sale['date'].strftime('%Y-%m-%d')
             day_payments = payments_by_date.get(date_str, {})
-            day_items = items_by_date.get(date_str) or {}
-            day_cost_of_goods_sold = float(day_items.get('cogs') or 0)
-            day_gross_profit = float(day_items.get('item_revenue') or 0) - day_cost_of_goods_sold
+            dp = days.get(sale['date']) or profit_by(Sale.objects.none())
+            day_cost_of_goods_sold = dp['cost_of_goods_sold']
+            day_gross_profit = dp['gross_profit']
 
-            # Net profit (estimated as gross profit minus 5% operating costs)
-            day_net_profit = day_gross_profit * 0.95
+            day_net_profit = dp['net_profit']
 
             result.append({
                 'date': date_str,
+                'unitemised_sales': dp['unitemised_sales'],
+                'refunds': dp['refunds'],  # refunds on this day's sales (used for profit)
                 'total_sales': float(sale['total_sales']),
                 'total_returns': returns_by_date.get(date_str, {}).get('total_returns', 0),
                 'return_transactions': returns_by_date.get(date_str, {}).get('return_count', 0),
@@ -1917,21 +1900,10 @@ class ProductPriceListPDFView(generics.GenericAPIView):
             sale__voided=False
         ).select_related('product')
 
-        gross_profit = 0
-        for item in sales_items:
-            if item.product and item.product.cost_price:
-                profit_per_item = (item.unit_price - item.product.cost_price) * item.quantity
-                gross_profit += float(profit_per_item)
-
-        # Calculate cost of goods sold
-        cost_of_goods_sold = sum(
-            float(item.product.cost_price * item.quantity)
-            for item in sales_items
-            if item.product and item.product.cost_price
-        )
-
-        # Net profit (estimated as gross profit minus 5% operating costs)
-        net_profit = gross_profit * 0.95
+        _p = profit_by(Sale.objects.filter(id__in=sales_items.values('sale_id')))
+        gross_profit = _p['gross_profit']
+        cost_of_goods_sold = _p['cost_of_goods_sold']
+        net_profit = _p['net_profit']
 
         # Get all sales for today with payment info (exclude voided)
         all_sales = Sale.objects.filter(

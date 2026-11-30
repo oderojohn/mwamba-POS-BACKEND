@@ -765,24 +765,25 @@ class ProfitAnalysisView(ListAPIView):
             start_date = today.replace(day=1)
             end_date = today
 
-        # Get sales history with profit data
-        sales = SalesHistory.objects.filter(
-            sale_date__date__range=[start_date, end_date]
-        )
+        from sales.models import Sale, SaleItem
+        from reports.views import profit_by
+        from django.db.models import DecimalField, ExpressionWrapper
+        from django.db.models.functions import Coalesce
+        period_sales = Sale.objects.filter(sale_date__date__range=[start_date, end_date])
+        p = profit_by(period_sales)
+        total_sales = {'total_revenue': p['net_sales'], 'total_cost': p['cost_of_goods_sold'],
+                       'total_profit': p['gross_profit']}
 
-        total_sales = sales.aggregate(
-            total_revenue=Sum('total_price'),
-            total_cost=Sum(F('cost_price') * F('quantity'), output_field=models.DecimalField()),
-            total_profit=Sum('profit')
-        )
-
-        # Product-wise profit analysis
-        product_profits = sales.values('product__name').annotate(
-            revenue=Sum('total_price'),
-            cost=Sum('cost_price') * Sum('quantity'),
-            profit=Sum('profit'),
-            quantity_sold=Sum('quantity')
-        ).order_by('-profit')
+        # Product-wise profit (itemised sales; units kept after returns, cost at time of sale)
+        money = DecimalField(max_digits=14, decimal_places=2)
+        kept = F('quantity') - F('returned_quantity')
+        product_profits = SaleItem.objects.filter(sale__in=period_sales.filter(voided=False)).values(
+            'product__name').annotate(
+            revenue=Sum(ExpressionWrapper(F('unit_price') * kept, output_field=money)),
+            cost=Sum(ExpressionWrapper(Coalesce(F('cost_price'), F('product__cost_price')) * kept,
+                                       output_field=money)),
+            quantity_sold=Sum(kept),
+        ).annotate(profit=F('revenue') - F('cost')).order_by('-profit')
 
         data = {
             'period': {
@@ -793,7 +794,8 @@ class ProfitAnalysisView(ListAPIView):
                 'total_revenue': float(total_sales['total_revenue'] or 0),
                 'total_cost': float(total_sales['total_cost'] or 0),
                 'total_profit': float(total_sales['total_profit'] or 0),
-                'profit_margin': (total_sales['total_profit'] or 0) / (total_sales['total_revenue'] or 1) * 100
+                'profit_margin': (total_sales['total_profit'] or 0) / (total_sales['total_revenue'] or 1) * 100,
+                'unitemised_sales': p['unitemised_sales'],
             },
             'product_analysis': list(product_profits)
         }

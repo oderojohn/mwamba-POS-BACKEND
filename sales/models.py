@@ -90,6 +90,8 @@ class SaleItem(models.Model):
     unit_price = models.DecimalField(max_digits=10, decimal_places=2)
     discount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     returned_quantity = models.PositiveIntegerField(default=0)  # Track how many items have been returned
+    # product cost price frozen at the time of sale (reports use it for cost of goods sold)
+    cost_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
 
     def __str__(self):
         return f"{self.product.name} - {self.quantity}"

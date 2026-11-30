@@ -314,3 +314,19 @@ class ReturnTests(SalesTestBase):
             {'sale_item_id': r.data['items'][0]['id'], 'quantity': 1, 'reason': 'x'}]}, format='json')
         self.assertEqual(rr.status_code, 201, rr.data)
         self.assertEqual(Decimal(rr.data['total_refund_amount']), Decimal('90.00'))
+
+
+class HeldOrderSyncTests(SalesTestBase):
+    def test_items_added_at_the_till_are_billed_and_stocked(self):
+        r = self.client.post('/api/sales/', {'hold_order': True, 'items': [
+            {'product': self.beer.id, 'quantity': 2}]}, format='json')
+        cart_id = r.data['cart_id']
+        # cashier adds wine and changes beer to 3 at the till, then completes
+        done = self.client.post(f'/api/sales/{cart_id}/complete_held_order/', {
+            'payment_method': 'cash', 'items': [{'product': self.beer.id, 'quantity': 3},
+                                                {'product': self.wine.id, 'quantity': 1}]}, format='json')
+        self.assertEqual(done.status_code, 201, done.data)
+        self.assertEqual(Decimal(done.data['final_amount']), Decimal('550.00'))  # 3x100 + 250
+        self.assertEqual(len(done.data['items']), 2)
+        self.assertEqual(self.stock(self.beer), 7)
+        self.assertEqual(self.stock(self.wine), 4)

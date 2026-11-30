@@ -88,6 +88,10 @@ def _post(path, payload):
         raise BizkitError(f'Could not reach Bizkit: {getattr(e, "reason", e)}')
     if isinstance(body, dict) and body.get('success') is False:
         raise BizkitError(body.get('message') or 'Bizkit rejected the request', status=status, body=body)
+    # Bizkit can relay KRA's raw answer with HTTP 200: resultCd other than 000/001 is a rejection
+    if isinstance(body, dict) and body.get('resultCd') not in (None, '000', '001'):
+        raise BizkitError(f"KRA eTIMS {body.get('resultCd')}: {body.get('resultMsg') or 'rejected'}",
+                          status=status, body=body)
     return status, body
 
 

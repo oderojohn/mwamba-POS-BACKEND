@@ -267,3 +267,17 @@ class ReplayTests(KraTestBase):
         self.sell([{'product': self.beer.id, 'quantity': 1}], client_txn_id='lost-1', kra_receipt=True)
         self.assertEqual(KraInvoice.objects.count(), 1)
         self.assertEqual(Sale.objects.count(), 1)
+
+
+@mock.patch.dict('os.environ', BIZKIT_ENV)
+class KraResultCodeTests(KraTestBase):
+    def test_http_200_with_kra_error_code_is_a_failure(self):
+        self.sell([{'product': self.beer.id, 'quantity': 1}], kra_receipt=True)
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.status = 200
+        resp.__enter__.return_value.read.return_value = b'{"resultCd":"901","resultMsg":"It is not valid device"}'
+        with mock.patch('urllib.request.urlopen', return_value=resp):
+            self.assertEqual(services.transmit_pending(), 0)
+        inv = KraInvoice.objects.get()
+        self.assertEqual(inv.status, 'failed')
+        self.assertIn('901', inv.error)

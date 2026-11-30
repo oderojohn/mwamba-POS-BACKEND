@@ -10,7 +10,7 @@ from sales.models import Sale
 from shifts.models import Shift
 from users.models import UserProfile
 
-from .views import sales_profit
+from .views import sales_profit, profit_by
 
 
 class SalesProfitTests(TestCase):
@@ -71,3 +71,29 @@ class SalesProfitTests(TestCase):
         self.assertEqual(rows[0]['total_sales'], 300.0)
         self.assertEqual(rows[0]['cost_of_goods_sold'], 180.0)
         self.assertEqual(rows[0]['gross_profit'], 120.0)
+
+
+class ProfitDefinitionTests(SalesProfitTests):
+    def test_unitemised_part_of_old_sales_is_kept_out_of_profit(self):
+        kept = self.sell(2)                              # 200 sales, 120 cost
+        Sale.objects.filter(pk=kept['id']).update(total_amount=Decimal('500'), final_amount=Decimal('500'))
+        p = profit_by(Sale.objects.all())
+        self.assertEqual(p['net_sales'], 500.0)          # money taken is still reported
+        self.assertEqual(p['unitemised_sales'], 300.0)   # no items behind 300 of it
+        self.assertEqual(p['cost_of_goods_sold'], 120.0)
+        self.assertEqual(p['gross_profit'], 80.0)        # profit only where cost is known
+        self.assertEqual(p['net_profit'], p['gross_profit'])
+
+    def test_cost_is_frozen_at_time_of_sale(self):
+        self.sell(1)
+        Product.objects.filter(pk=self.p.pk).update(cost_price=Decimal('90'))
+        self.assertEqual(profit_by(Sale.objects.all())['cost_of_goods_sold'], 60.0)
+
+    def test_reports_agree(self):
+        from datetime import date as d
+        self.sell(3)
+        t = d.today()
+        rows = self.c.get(f'/api/reports/sales-summary/?date_from={t}&date_to={t}').data
+        shifts = self.c.get(f'/api/reports/sales-summary/?all_shifts=true&date_from={t}&date_to={t}').data
+        self.assertEqual(sum(r['gross_profit'] for r in rows), shifts['gross_profit'])
+        self.assertEqual(shifts['net_profit'], shifts['gross_profit'])

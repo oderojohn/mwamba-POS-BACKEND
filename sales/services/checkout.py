@@ -142,7 +142,12 @@ def checkout(*, user, data, held_cart_id=None):
                     return done, False, _extras(done)
             if cart.status != 'held':
                 raise SaleError('Held order not found', status=404)
-            lines = [(ci.product_id, int(ci.quantity), money(ci.discount)) for ci in cart.cartitem_set.all()]
+            if data.get('items'):
+                # the till sends what is in the cart now (items may have been added or changed
+                # after holding); bill exactly that, re-priced on the server
+                lines = _parse_lines(data.get('items'))
+            else:
+                lines = [(ci.product_id, int(ci.quantity), money(ci.discount)) for ci in cart.cartitem_set.all()]
             if not lines:
                 raise SaleError('Held order has no items')
         else:
@@ -187,8 +192,10 @@ def checkout(*, user, data, held_cart_id=None):
             for product, qty, price, discount in priced:
                 CartItem.objects.create(cart=cart, product=product, quantity=qty, unit_price=price, discount=discount)
         else:
+            # make the held cart match exactly what is being sold
+            cart.cartitem_set.all().delete()
             for product, qty, price, discount in priced:
-                cart.cartitem_set.filter(product=product).update(unit_price=price)
+                CartItem.objects.create(cart=cart, product=product, quantity=qty, unit_price=price, discount=discount)
             cart.status = 'closed'
             if customer:
                 cart.customer = customer
@@ -206,7 +213,8 @@ def checkout(*, user, data, held_cart_id=None):
         sale.save()
 
         for product, qty, price, discount in priced:
-            SaleItem.objects.create(sale=sale, product=product, quantity=qty, unit_price=price, discount=discount)
+            SaleItem.objects.create(sale=sale, product=product, quantity=qty, unit_price=price, discount=discount,
+                                    cost_price=product.cost_price)
             try:
                 stock.deduct_for_sale(product, qty, unit_price=price, receipt_number=sale.receipt_number,
                                       user=profile, customer=customer)
